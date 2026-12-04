@@ -1,0 +1,9 @@
+{
+  "name": "sign-in-with-here-browser-sample",
+  "private": true,
+  "description": "Sample web app that signs users in with their HERE Enterprise Browser account using OpenID Connect.",
+  "license": "MIT",
+  "scripts": {
+    "run": "node server.js"
+  }
+}
