@@ -122,11 +122,21 @@ const redirect = (res, location, cookie) => {
     res.end();
 };
 
-const redirectError = (res, error, description) => {
+const clearLoginCookie = 'login=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0';
+
+const redirectError = (res, error, description, cookie) => {
     const target = new URL('/', `http://127.0.0.1:${config.port}`);
     target.searchParams.set('error', String(error).slice(0, 80));
     if (description) target.searchParams.set('error_description', String(description).slice(0, 180));
-    redirect(res, `${target.pathname}${target.search}`);
+    redirect(res, `${target.pathname}${target.search}`, cookie);
+};
+
+const requestPath = (req) => {
+    try {
+        return new URL(req.url || '/', `http://127.0.0.1:${config.port}`).pathname;
+    } catch {
+        return undefined;
+    }
 };
 
 const dropExpired = (store, now) => {
@@ -230,10 +240,12 @@ const startLogin = async (res) => {
     const metadata = await loadDiscovery();
     const state = randomId();
     const nonce = randomId();
+    const loginId = randomId();
     // The challenge is the SHA-256 of this verifier. The verifier is sent only when exchanging the code.
     const verifier = randomId();
     const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-    pendingLogins.set(state, { verifier, nonce, issuer: metadata.issuer, expiresAt: now + PENDING_TTL_MS });
+    // The login cookie ties this state to the browser that started sign-in.
+    pendingLogins.set(state, { verifier, nonce, loginId, issuer: metadata.issuer, expiresAt: now + PENDING_TTL_MS });
 
     const authorize = new URL(metadata.authorization_endpoint);
     authorize.searchParams.set('response_type', 'code');
@@ -244,25 +256,27 @@ const startLogin = async (res) => {
     authorize.searchParams.set('nonce', nonce);
     authorize.searchParams.set('code_challenge', challenge);
     authorize.searchParams.set('code_challenge_method', 'S256');
-    redirect(res, authorize.toString());
+    redirect(res, authorize.toString(), `login=${loginId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${PENDING_TTL_MS / 1000}`);
 };
 
 const finishLogin = async (req, res) => {
     const query = new URL(req.url, `http://127.0.0.1:${config.port}`).searchParams;
     const states = query.getAll('state');
     const pending = states.length === 1 ? pendingLogins.get(states[0]) : undefined;
-    if (pending) pendingLogins.delete(states[0]);
-    if (!pending || pending.expiresAt <= Date.now()) {
+    const loginId = readCookie(req, 'login');
+    // Leave the pending sign-in in place when the cookie does not match, so the original browser can still finish.
+    if (!pending || pending.expiresAt <= Date.now() || !loginId || !same(loginId, pending.loginId)) {
         redirectError(res, 'invalid_state', 'Start sign-in again.');
         return;
     }
+    pendingLogins.delete(states[0]);
     if (query.get('error')) {
-        redirectError(res, query.get('error'), query.get('error_description') || '');
+        redirectError(res, query.get('error'), query.get('error_description') || '', clearLoginCookie);
         return;
     }
     const code = query.get('code');
     if (!code || query.getAll('code').length !== 1) {
-        redirectError(res, 'invalid_request', 'The sign-in response had no authorization code.');
+        redirectError(res, 'invalid_request', 'The sign-in response had no authorization code.', clearLoginCookie);
         return;
     }
 
@@ -284,7 +298,7 @@ const finishLogin = async (req, res) => {
     });
     const token = await tokenResponse.json().catch(() => ({}));
     if (!tokenResponse.ok) {
-        redirectError(res, token.error || 'token_error', token.error_description || 'The code could not be exchanged.');
+        redirectError(res, token.error || 'token_error', token.error_description || 'The code could not be exchanged.', clearLoginCookie);
         return;
     }
 
@@ -295,13 +309,15 @@ const finishLogin = async (req, res) => {
     }
     const scope = typeof token.scope === 'string' && token.scope.trim() ? token.scope : config.scopes;
     // Remember the scopes and UserInfo claims. The access token is not stored.
+    // Drop sessions whose cookies have already expired so the map does not grow forever.
+    dropExpired(sessions, Date.now());
     const sessionId = randomId();
     sessions.set(sessionId, {
         scopes: scope.split(/\s+/).filter(Boolean),
         user: userFromClaims(userinfo),
         expiresAt: Date.now() + SESSION_TTL_SECONDS * 1000,
     });
-    redirect(res, '/', `sid=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_SECONDS}`);
+    redirect(res, '/', [`sid=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_SECONDS}`, clearLoginCookie]);
 };
 
 const currentSession = (req) => {
@@ -317,7 +333,8 @@ const currentSession = (req) => {
 };
 
 const route = async (req, res) => {
-    const pathname = new URL(req.url, `http://127.0.0.1:${config.port}`).pathname;
+    const pathname = requestPath(req);
+    if (!pathname) return sendJson(res, 400, { error: 'bad_request' });
     if (req.method === 'GET' && pathname === '/') return sendFile(res, 'index.html', 'text/html; charset=utf-8');
     if (req.method === 'GET' && pathname === '/app.js') return sendFile(res, 'app.js', 'text/javascript; charset=utf-8');
     if (req.method === 'GET' && pathname === '/favicon.ico') {
@@ -351,7 +368,8 @@ const server = http.createServer((req, res) => {
         const message = error instanceof Error ? error.message : 'Sign-in failed.';
         console.error(message);
         if (res.headersSent) return;
-        const pathname = new URL(req.url || '/', `http://127.0.0.1:${config.port}`).pathname;
+        const pathname = requestPath(req);
+        if (!pathname) return sendJson(res, 400, { error: 'bad_request' });
         if (pathname === '/login' || pathname === '/callback') {
             redirectError(res, 'sign_in_failed', message);
             return;
