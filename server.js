@@ -378,7 +378,8 @@ const server = http.createServer((req, res) => {
     });
 });
 
-server.listen(config.port, '127.0.0.1', () => {
+// Hosting platforms need HOST=0.0.0.0 so their proxy can reach the server.
+server.listen(config.port, process.env.HOST || '127.0.0.1', () => {
     const redirectUrl = new URL(config.redirectUri);
     const redirectPort = Number(redirectUrl.port || (redirectUrl.protocol === 'https:' ? 443 : 80));
     if (redirectPort !== config.port) {
